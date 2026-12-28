@@ -2,6 +2,7 @@
 // Version 1.0 Release Date 2020-12-28
 // Version 1.1 Release Date 2021-01-28
 // Version 1.2 Release Date 2021-05-05
+// Version 1.2.1 Release Date 2021-12-02
 
 /*
 Copyright (c) 2020-2021 CuriousTorvald
@@ -25,7 +26,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
  */
 
-const THEVERSION = "1.2"
+/*
+ * This is the reference interpreter (src/basic.js of TerranBASIC) adapted to run on a web browser. It is deliberately
+ * kept close to the original so that changes can be carried over with a plain diff: the code is not re-indented, and
+ * everything that touches the machine goes through the `host` object (see createHost() in runner.js), which stands in
+ * for the TSVM.
+ *
+ * The original blocks while it waits for the user, which a web page can't do. Therefore everything that may end up
+ * evaluating a BASIC expression is a generator function here, and must be called like `let ret = yield f(x)`. Either
+ * another generator or a Promise gets yielded, and execute() in runner.js resumes the caller when it's done. As those
+ * calls don't use the stack of the Javascript, BASIC programs can recurse way deeper than they could on the original.
+ *
+ * @param host see createHost() in runner.js
+ */
+function* TerranBASIC(host) {
+
+const { sys, con, com, graphics, serial, files, editor, print, println } = host
+
+const THEVERSION = "1.2.1"
 
 const PROD = true
 let INDEX_BASE = 0
@@ -33,9 +51,8 @@ let TRACEON = (!PROD) && true
 let DBGON = (!PROD) && true
 let DATA_CURSOR = 0
 let DATA_CONSTS = []
-const BASIC_HOME_PATH = "/home/basic/"
 
-let vmemsize = 65536
+let vmemsize = sys.maxmem()
 
 let cmdbuf = [] // index: line number
 let gotoLabels = {}
@@ -67,14 +84,14 @@ function cloneObject(o) { return JSON.parse(JSON.stringify(o)) }
 class ParserError extends Error {
     constructor(...args) {
         super(...args)
-//         Error.captureStackTrace(this, ParserError)
+        if (Error.captureStackTrace) Error.captureStackTrace(this, ParserError)
     }
 }
 
 class BASICerror extends Error {
     constructor(...args) {
         super(...args)
-//         Error.captureStackTrace(this, ParserError)
+        if (Error.captureStackTrace) Error.captureStackTrace(this, ParserError)
     }
 }
 
@@ -87,7 +104,13 @@ lang.badFunctionCallFormat = function(line, reason) {
 }
 lang.unmatchedBrackets = Error("Unmatched brackets")
 lang.missingOperand = Error("Missing operand")
-lang.noSuchFile = Error("No such file")
+lang.noSuchFile = function(path) {
+    return Error("No such file: "+path)
+}
+lang.userBreak = Error("Break") // thrown to unwind a running program when the user hits Ctrl-C
+lang.stackOverflow = function(line) {
+    return Error("Stack overflow in "+line)
+}
 lang.outOfData = function(line) {
     return Error("Out of DATA"+(line !== undefined ? (" in "+line) : ""))
 }
@@ -108,7 +131,12 @@ lang.refError = function(line, obj) {
 }
 lang.nowhereToReturn = function(line) { return "RETURN without GOSUB in " + line }
 lang.errorinline = function(line, stmt, errobj) {
-    return Error('Error'+((line !== undefined) ? (" in "+line) : "")+' on "'+stmt+'": '+errobj)
+    // Don't wrap what is already wrapped: this gets called on every level of a recursive function
+    if (errobj === lang.userBreak || errobj instanceof RangeError || errobj.isInline) return errobj
+    serial.printerr(`${errobj}\n${errobj.stack || "Stack trace undefined"}`)
+    let e = Error('Error'+((line !== undefined) ? (" in "+line) : "")+' on "'+stmt+'": '+errobj)
+    e.isInline = true
+    return e
 }
 lang.parserError = function(line, errorobj) {
     return Error("Parser error in " + line + ": " + errorobj)
@@ -133,63 +161,6 @@ lang.ord = function(n) {
     return n+"th"
 }
 Object.freeze(lang)
-
-let fs = {}
-fs._close = function(portNo) {
-    com.sendMessage(portNo, "CLOSE")
-}
-fs._flush = function(portNo) {
-    com.sendMessage(portNo, "FLUSH")
-}
-// @return true if operation committed successfully, false if:
-//             - opening file with R-mode and target file does not exists
-//         throws if:
-//             - java.lang.NullPointerException if path is null
-//             - Error if operation mode is not "R", "W" nor "A"
-fs.open = function(path, operationMode) {
-    var port = _BIOS.FIRST_BOOTABLE_PORT
-
-    fs._flush(port[0]); fs._close(port[0])
-
-    var mode = operationMode.toUpperCase()
-    if (mode != "R" && mode != "W" && mode != "A") {
-        throw Error("Unknown file opening mode: " + mode)
-    }
-
-    com.sendMessage(port[0], "OPEN"+mode+'"'+BASIC_HOME_PATH+path+'",'+port[1])
-    let response = com.getStatusCode(port[0])
-    return (response == 0)
-}
-// @return the entire contents of the file in String
-fs.readAll = function() {
-    var port = _BIOS.FIRST_BOOTABLE_PORT
-    com.sendMessage(port[0], "READ")
-    var response = com.getStatusCode(port[0])
-    if (135 == response) {
-        throw Error("File not opened")
-    }
-    if (response < 0 || response >= 128) {
-        throw Error("Reading a file failed with "+response)
-    }
-    return com.pullMessage(port[0])
-}
-fs.write = function(string) {
-    var port = _BIOS.FIRST_BOOTABLE_PORT
-    com.sendMessage(port[0], "WRITE"+string.length)
-    var response = com.getStatusCode(port[0])
-    if (135 == response) {
-        throw Error("File not opened")
-    }
-    if (response < 0 || response >= 128) {
-        throw Error("Writing a file failed with "+response)
-    }
-    com.sendMessage(port[0], string)
-    fs._flush(port[0]); fs._close(port[0])
-}
-Object.freeze(fs)
-
-// implement your own con object here
-// requirements: reset_graphics(), getch(), curs_set(int), hitterminate(), resetkeybuf(), addch(int)
 
 let getUsedMemSize = function() {
     var varsMemSize = 0
@@ -218,24 +189,10 @@ let reLineNum = /^[0-9]+ /
 let reNumber = /([0-9]*[.][0-9]+[eE]*[\-+0-9]*[fF]*|[0-9]+[.eEfF][0-9+\-]*[fF]?)|([0-9]+(\_[0-9])*)|(0[Xx][0-9A-Fa-f_]+)|(0[Bb][01_]+)/
 let reNum = /[0-9]+/
 let tbasexit = false
-const termWidth = con.getmaxyx()[1]
-const termHeight = con.getmaxyx()[0]
-const greetText = (termWidth >= 70) ? `Terran BASIC ${THEVERSION}  `+String.fromCharCode(179)+"  Scratchpad Memory: "+vmemsize+" bytes" : `Terran BASIC ${THEVERSION}`
-const greetLeftPad = (termWidth - greetText.length - 6) >> 1
-const greetRightPad = termWidth - greetLeftPad - greetText.length - 6
 
-/*con.clear()
-con.color_pair(253,255)
-print('  ');con.addch(17)
-con.color_pair(0,253)
-con.move(1,4)
-print(" ".repeat(greetLeftPad)+greetText+" ".repeat(greetRightPad))
-con.color_pair(253,255)
-con.addch(16);con.curs_right();print('  ')
-con.move(3,1)
-
-con.color_pair(253,255)
-println(prompt)*/
+println("Terran BASIC Web Runtime version 0.1")
+println("Terran BASIC Version "+THEVERSION)
+println(prompt)
 
 // variable object constructor
 /** variable object constructor
@@ -251,10 +208,10 @@ let BasicVar = function(literal, type) {
 // creates empty tree node
 let astToString = function(ast, depth, isFinalLeaf) {
     let l__ = "| "
-    
+
     let recDepth = depth || 0
     if (!isAST(ast)) return ""
-    
+
     let hastStr = ast.astHash
     let sb = ""
     let marker = ("lit" == ast.astType) ? "i" :
@@ -286,7 +243,7 @@ let monadToString = function(monad, depth) {
                 (isMonad(e)) ? `M"${e.mHash}"` :
                 e
         }
-        
+
         let m = monad.mVal
         while (1) {
             sb += elemToStr(m.p)
@@ -398,6 +355,14 @@ let BasicMemoMonad = function(m) {
     this.seq = undefined // unused
 }
 // I'm basically duck-typing here...
+// some of the builtins (e.g. MAP) are generator functions and some are not
+let isPending = (o) => o !== undefined && o !== null && typeof o.next == "function"
+// @return what the user has typed for the running program
+let readUserInput = function*() {
+    let s = yield sys.read()
+    if (s === undefined) throw lang.userBreak
+    return s.trim()
+}
 let isMonad = (o) => (o === undefined) ? false : (o.mType !== undefined)
 
 let literalTypes = ["string", "num", "bool", "array", "generator", "usrdefun", "monad"]
@@ -454,11 +419,11 @@ let findHighestIndex = function(exprTree) {
             if (it.astType == "defun_args") {
                 let recIndex = it.astValue[0]
                 let ordIndex = it.astValue[1]
-                
+
                 if (recIndex > highestIndex[0]) {
                     highestIndex = [recIndex, 0]
                 }
-                
+
                 if (recIndex == highestIndex[0] && ordIndex > highestIndex[1]) {
                     highestIndex[1] = ordIndex
                 }
@@ -478,15 +443,15 @@ let indexDec = function(node, recIndex) {
     }
     else return node
 }
-let curryDefun = function(inputTree, inputValue) {    
+let curryDefun = function(inputTree, inputValue) {
     let exprTree = cloneObject(inputTree)
     let value = cloneObject(inputValue)
     let highestIndex = findHighestIndex(exprTree)[0]
-    
+
     if (DBGON) {
         serial.println("[curryDefun] highest index to curry: "+highestIndex)
     }
-    
+
     let substitution = new BasicAST()
     if (isAST(value)) {
         substitution = value
@@ -496,34 +461,34 @@ let curryDefun = function(inputTree, inputValue) {
         substitution.astType = JStoBASICtype(value)
         substitution.astValue = value
     }
-    
+
     // substitute the highest index with given value
     /*bF._recurseApplyAST(exprTree, it => {
         return (it.astType == "defun_args" && it.astValue[0] === highestIndex[0] && it.astValue[1] === highestIndex[1]) ? substitution : it
     });*/
-    
+
     // substitute the highest index [max recIndex, 0] with given value
     // and if recIndex is same as the highestIndex and ordIndex is greater than zero,
     // decrement the ordIndex
     bF._recurseApplyAST(exprTree, it => {
         return (it.astType == "defun_args" && it.astValue[0] === highestIndex && it.astValue[1] === 0) ? substitution : indexDec(it, highestIndex)
     })
-    
+
     return exprTree
 }
-let getMonadEvalFun = (monad) => function(lnum, stmtnum, args, sep) {
+let getMonadEvalFun = (monad) => function*(lnum, stmtnum, args, sep) {
     if (!isMonad(monad)) throw lang.badFunctionCallFormat(lnum, "not a monad")
-        
+
     if (DBGON) {
         serial.println("[BASIC.MONADEVAL] monad:")
         serial.println(monadToString(monad))
     }
-    
+
     if (monad.mType == "funseq") {
         let arg = args[0]
-        monad.mVal.forEach(f => {
-            arg = bS.getDefunThunk(f)(lnum, stmtnum, [arg])
-        })
+        for (let f of monad.mVal) {
+            arg = yield bS.getDefunThunk(f)(lnum, stmtnum, [arg])
+        }
         return arg
     }
     else {
@@ -541,7 +506,7 @@ let countArgs = function(defunTree) {
         if (it.astType == "defun_args" && it.astValue > cnt)
             cnt = it.astValue
     })
-    
+
     return cnt+1
 }
 let argCheckErr = function(lnum, o) {
@@ -706,7 +671,7 @@ bS.getArrayIndexFun = function(lnum, stmtnum, arrayName, array) {
             let dimcnt = 1
             let oldIndexingStr = ""
             let indexingstr = ""
-            
+
             dims.forEach(d => {
                 oldIndexingStr = indexingstr
                 indexingstr += `[${d-INDEX_BASE}]`
@@ -730,25 +695,25 @@ bS.getArrayIndexFun = function(lnum, stmtnum, arrayName, array) {
  */
 bS.getDefunThunk = function(exprTree, norename) {
     if (!isRunnable(exprTree)) throw new BASICerror("not a syntax tree")
-    
+
     // turns funseq-monad into runnable function
     if (isMonad(exprTree)) return getMonadEvalFun(exprTree)
-    
+
     let tree = cloneObject(exprTree) // ALWAYS create new tree instance!
-    
-    return function(lnum, stmtnum, args, seps) {
+
+    return function*(lnum, stmtnum, args, seps) {
         if (lnum === undefined || stmtnum === undefined) throw Error(`Line or statement number is undefined: (${lnum},${stmtnum})`)
-        
+
         if (!norename) {
             let argsMap = args.map(it => {
                 //argCheckErr(lnum, it)
                 let rit = resolve(it)
                 return [JStoBASICtype(rit), rit] // substitute for [astType, astValue]
             })
-            
+
             // bind arguments
             lambdaBoundVars.unshift(argsMap)
-            
+
             if (DBGON) {
                 serial.println("[BASIC.getDefunThunk.invoke] unthunking: ")
                 serial.println(astToString(tree))
@@ -757,7 +722,7 @@ bS.getDefunThunk = function(exprTree, norename) {
                 serial.println("[BASIC.getDefunThunk.invoke] lambda bound vars:")
                 serial.println(theLambdaBoundVars())
             }
-            
+
             // perform renaming
             bF._recurseApplyAST(tree, (it) => {
                 if ("defun_args" == it.astType) {
@@ -765,33 +730,33 @@ bS.getDefunThunk = function(exprTree, norename) {
                         serial.println("[BASIC.getDefunThunk.invoke] thunk renaming arg-tree branch:")
                         serial.println(astToString(it))
                     }
-                    
+
                     let recIndex = it.astValue[0]
                     let argIndex = it.astValue[1]
-                    
+
                     let theArg = lambdaBoundVars[recIndex][argIndex] // instanceof theArg == resolved version of SyntaxTreeReturnObj
-                    
+
                     if (theArg !== undefined) { // this "forgiveness" is required to implement currying
                         if (DBGON) {
                             serial.println("[BASIC.getDefunThunk.invoke] thunk renaming-theArg: "+theArg)
                             serial.println(`${Object.entries(theArg)}`)
                         }
-                        
+
                         if (theArg[0] === "null") {
                             throw new BASICerror(`Bound variable is ${theArg}; lambdaBoundVars: ${theLambdaBoundVars()}`)
                         }
-                        
+
                         it.astValue = theArg[1]
                         it.astType = theArg[0]
                     }
-                    
+
                     if (DBGON) {
                         serial.println("[BASIC.getDefunThunk.invoke] thunk successfully renamed arg-tree branch:")
                         serial.println(astToString(it))
                     }
                 }
             })
-            
+
             if (DBGON) {
                 serial.println("[BASIC.getDefunThunk.invoke] resulting thunk tree:")
                 serial.println(astToString(tree))
@@ -803,42 +768,42 @@ bS.getDefunThunk = function(exprTree, norename) {
                 serial.println(astToString(tree))
             }
         }
-        
+
         // evaluate new tree
         if (DBGON) {
             serial.println("[BASIC.getDefunThunk.invoke] evaluating tree:")
         }
-        let ret = resolve(bF._executeSyntaxTree(lnum, stmtnum, tree, 0))
-        
+        let ret = resolve(yield bF._executeSyntaxTree(lnum, stmtnum, tree, 0))
+
         // unbind previously bound arguments
         if (!norename) {
             lambdaBoundVars.shift()
         }
-        
+
         return ret
     }
 }
 bS.wrapBuiltinToUsrdefun = function(funcname) {
     let argCount = bS.builtin[funcname].argc
-    
+
     if (argCount === undefined) throw new BASICerror(`${funcname} cannot be wrapped into usrdefun`)
-    
+
     let leaves = []
     for (let k = 0; k < argCount; k++) {
         let l = new BasicAST()
         l.astLnum = "**"
         l.astValue = [0,k]
         l.astType = "defun_args"
-        
+
         leaves.push(l)
     }
-    
+
     let tree = new BasicAST()
     tree.astLnum = "**"
     tree.astValue = funcname
     tree.astType = "function"
     tree.astLeaves = leaves
-    
+
     return tree
 }
 /* Accepts troValue, assignes to BASIC variable, and returns internal_assign_object
@@ -856,6 +821,7 @@ bS.addAsBasicVar = function(lnum, troValue, rh) {
         let varname = troValue.toUpperCase()
         //println("input varname: "+varname)
         if (_basicConsts[varname]) throw lang.asgnOnConst(lnum, varname)
+        if (bS.builtin[varname]) throw lang.asgnOnConst(lnum, varname)
         let type = JStoBASICtype(rh)
         bS.vars[varname] = new BasicVar(rh, type)
         return {asgnVarName: varname, asgnValue: rh}
@@ -1294,12 +1260,12 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 | leaves: 0
 | value: undefined (type: undefined)
 `-----------------
-|  
+|
 | ¶ Line 10 (string)
 | | leaves: 0
 | | value: what is your name (type: string)
 | `-----------------
-|  
+|
 | i Line 10 (literal)
 | | leaves: 0
 | | value: A$ (type: string)
@@ -1314,19 +1280,19 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 | | leaves: 0
 | | value: what is your name (type: string)
 | `-----------------
-|  
+|
 | i Line 10 (literal)
 | | leaves: 0
 | | value: A$ (type: string)
 | `-----------------
 `-----------------
 */
-"INPUT" : {argc:1, f:function(lnum, stmtnum, args) {
+"INPUT" : {argc:1, f:function*(lnum, stmtnum, args) {
     if (args.length != 1) throw lang.syntaxfehler(lnum, args.length+lang.aG)
     let troValue = args[0].troValue
 
     // print out prompt text
-    print("? "); var rh = sys.read().trim()
+    print("? "); var rh = yield readUserInput()
 
     // if string we got can be cast to number, do it
     // NOTE: empty string will be cast to 0, which corresponds to GW-BASIC
@@ -1334,8 +1300,8 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 
     return bS.addAsBasicVar(lnum, troValue, rh)
 }},
-"CIN" : {argc:0, f:function(lnum, stmtnum, args) {
-    return sys.read().trim()
+"CIN" : {argc:0, f:function*(lnum, stmtnum, args) {
+    return yield readUserInput()
 }},
 "END" : {argc:0, f:function(lnum, stmtnum, args) {
     serial.println("Program terminated in "+lnum)
@@ -1429,42 +1395,46 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 /* Syopsis: MAP function, functor
  */
 "MAP" : {argc:2, f:function(lnum, stmtnum, args) {
-    return twoArg(lnum, stmtnum, args, (fn, functor) => {
+    return twoArg(lnum, stmtnum, args, function*(fn, functor) {
         if (!isRunnable(fn)) throw lang.badFunctionCallFormat(lnum, "first argument is not a function: got "+JStoBASICtype(fn))
         if (!isGenerator(functor) && !Array.isArray(functor)) throw lang.syntaxfehler(lnum, "not a mappable type: "+functor+((typeof functor == "object") ? Object.entries(functor) : ""))
         // generator?
         if (isGenerator(functor)) functor = genToArray(functor)
 
-        return functor.map(it => bS.getDefunThunk(fn)(lnum, stmtnum, [it]))
+        let ret = []
+        for (let it of functor) ret.push(yield bS.getDefunThunk(fn)(lnum, stmtnum, [it]))
+        return ret
     })
 }},
 /* Synopsis: FOLD function, init_value, functor
  * a function must accept two arguments, of which first argument will be an accumulator
  */
 "FOLD" : {argc:3, f:function(lnum, stmtnum, args) {
-    return threeArg(lnum, stmtnum, args, (fn, init, functor) => {
+    return threeArg(lnum, stmtnum, args, function*(fn, init, functor) {
         if (!isRunnable(fn)) throw lang.badFunctionCallFormat(lnum, "first argument is not a function: got "+JStoBASICtype(fn))
         if (!isGenerator(functor) && !Array.isArray(functor)) throw lang.syntaxfehler(lnum, `not a mappable type '${Object.entries(args[2])}': `+functor+((typeof functor == "object") ? Object.entries(functor) : ""))
         // generator?
         if (isGenerator(functor)) functor = genToArray(functor)
 
         let akku = init
-        functor.forEach(it => {
-            akku = bS.getDefunThunk(fn)(lnum, stmtnum, [akku, it])
-        })
+        for (let it of functor) {
+            akku = yield bS.getDefunThunk(fn)(lnum, stmtnum, [akku, it])
+        }
         return akku
     })
 }},
 /* Syopsis: FILTER function, functor
  */
 "FILTER" : {argc:2, f:function(lnum, stmtnum, args) {
-    return twoArg(lnum, stmtnum, args, (fn, functor) => {
+    return twoArg(lnum, stmtnum, args, function*(fn, functor) {
         if (!isRunnable(fn)) throw lang.badFunctionCallFormat(lnum, "first argument is not a function: got "+JStoBASICtype(fn))
         if (!isGenerator(functor) && !Array.isArray(functor)) throw lang.syntaxfehler(lnum, `not a mappable type '${Object.entries(args[1])}': `+functor+((typeof functor == "object") ? Object.entries(functor) : (typeof functor)))
         // generator?
         if (isGenerator(functor)) functor = genToArray(functor)
 
-        return functor.filter(it => bS.getDefunThunk(fn)(lnum, stmtnum, [it]))
+        let ret = []
+        for (let it of functor) if (yield bS.getDefunThunk(fn)(lnum, stmtnum, [it])) ret.push(it)
+        return ret
     })
 }},
 /* GOTO and GOSUB won't work but that's probably the best...? */
@@ -1582,7 +1552,7 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 "$" : {argc:2, f:function(lnum, stmtnum, args) {
     let fn = resolve(args[0])
     let value = resolve(args[1]) // FIXME undefined must be allowed as we cannot distinguish between tree-with-value-of-undefined and just undefined
-    
+
     if (DBGON) {
         serial.println("[BASIC.BUILTIN.APPLY] applying this function tree... "+fn)
         serial.println(astToString(fn))
@@ -1590,7 +1560,7 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
         if (value !== undefined)
             serial.println(Object.entries(value))
     }
-    
+
     if (fn.mType == "funseq") {
         return getMonadEvalFun(fn)(lnum, stmtnum, [value])
     }
@@ -1599,8 +1569,8 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
         valueTree.astLnum = lnum
         valueTree.astType = JStoBASICtype(value)
         valueTree.astValue = value
-        
-        
+
+
         let newTree = new BasicAST()
         newTree.astLnum = lnum
         newTree.astValue = fn
@@ -1611,7 +1581,7 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
             serial.println("[BASIC.BUILTIN.APPLY] Here's your applied tree:")
             serial.println(astToString(newTree))
         }
-        
+
         return bF._executeSyntaxTree(lnum, stmtnum, newTree, 0)
     }
 }},
@@ -1620,7 +1590,7 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
 }},
 "REDUCE" : {noprod:1, argc:1, f:function(lnum, stmtnum, args) {
     return oneArg(lnum, stmtnum, args, bv => {
-        if (isAST(bv)) {            
+        if (isAST(bv)) {
             if (DBGON) {
                 serial.println("[BASIC.BUILTIN.REDUCE] reducing:")
                 serial.println(astToString(bv))
@@ -1629,23 +1599,23 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
                     serial.println(astToString(tree.astValue))
                 }*/
             }
-            
+
             let reduced = bF._uncapAST(bv, it => {
                 // TODO beta-eta reduction
                 return it
             })
-            
+
             if (DBGON) {
                 serial.println("[BASIC.BUILTIN.REDUCE] reduced: "+reduced)
                 serial.println(astToString(reduced))
             }
-            
+
             // re-wrap because tree-executor wants encapsulated function
             let newTree = new BasicAST()
             newTree.astLnum = lnum
             newTree.astType = JStoBASICtype(reduced)
             newTree.astValue = reduced
-            
+
             return newTree
         }
         else {
@@ -1659,27 +1629,27 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
  * @return another monad
  */
 ">>=" : {argc:2, f:function(lnum, stmtnum, args) {
-    return twoArg(lnum, stmtnum, args, (ma, a_to_mb) => {
+    return twoArg(lnum, stmtnum, args, function*(ma, a_to_mb) {
         if (!isMonad(ma)) throw lang.badFunctionCallFormat(lnum, "left-hand is not a monad: got "+JStoBASICtype(ma))
         if (!isRunnable(a_to_mb)) throw lang.badFunctionCallFormat(lnum, "right-hand is not a usrdefun: got "+JStoBASICtype(a_to_mb))
-        
+
         if (DBGON) {
             serial.println("[BASIC.BIND] binder:")
             serial.println(monadToString(ma))
             serial.println("[BASIC.BIND] bindee:")
             serial.println(astToString(a_to_mb))
         }
-        
+
         let a = ma.mVal
-        let mb = bS.getDefunThunk(a_to_mb)(lnum, stmtnum, [a])
-        
+        let mb = yield bS.getDefunThunk(a_to_mb)(lnum, stmtnum, [a])
+
         if (!isMonad(mb)) throw lang.badFunctionCallFormat(lnum, "right-hand function did not return a monad")
-                  
+
         if (DBGON) {
             serial.println("[BASIC.BIND] bound monad:")
             serial.println(monadToString(mb))
         }
-        
+
         return mb
     })
 }},
@@ -1692,17 +1662,17 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
     return twoArg(lnum, stmtnum, args, (ma, mb) => {
         if (!isMonad(ma)) throw lang.badFunctionCallFormat(lnum, "left-hand is not a monad: got "+JStoBASICtype(ma))
         if (!isMonad(mb)) throw lang.badFunctionCallFormat(lnum, "right-hand is not a monad: got "+JStoBASICtype(mb))
-        
+
         if (DBGON) {
             serial.println("[BASIC.BIND] binder:")
             serial.println(monadToString(ma))
             serial.println("[BASIC.BIND] bindee:")
             serial.println(monadToString(mb))
         }
-        
+
         let a = ma.mVal
         let b = mb.mVal
-        
+
         return mb
     })
 }},
@@ -1715,10 +1685,10 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
     return twoArg(lnum, stmtnum, args, (fa, fb) => {
         if (!isRunnable(fa)) throw lang.badFunctionCallFormat(lnum, "left-hand is not a function/funseq: got"+JStoBASICtype(fa))
         if (!isRunnable(fb)) throw lang.badFunctionCallFormat(lnum, "left-hand is not a function/funseq: got"+JStoBASICtype(fb))
-                  
+
         let ma = (isAST(fa)) ? [fa] : fa.mVal
         let mb = (isAST(fb)) ? [fb] : fb.mVal
-        
+
         let mc = mb.concat(ma)
         return new BasicFunSeq(mc)
     })
@@ -1762,32 +1732,32 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
     })
 }},
 /** type: (list of function) <*> (a functor)
- * Sequnetial application
- * 
+ * SEQUENTIAL APPLICATION
+ *
  * Can be implemented on pure TerranBASIC using:
  * APL = [FS, XS, ARR] ~> IF (LEN(FS) == 0) THEN ARR ELSE APL(TAIL(FS), XS, (IF (ARR == UNDEFINED) THEN {} ELSE ARR) # MAP(HEAD(FS), XS))
  */
 "<*>" : {argc:2, f:function(lnum, stmtnum, args) {
-    return twoArg(lnum, stmtnum, args, (fns, functor) => {
+    return twoArg(lnum, stmtnum, args, function*(fns, functor) {
         if (!Array.isArray(fns) || !isRunnable(fns[0])) throw lang.badFunctionCallFormat(lnum, "first argument is not a function: got "+JStoBASICtype(fns))
         if (!isGenerator(functor) && !Array.isArray(functor)) throw lang.syntaxfehler(lnum, "not a mappable type: "+functor+((typeof functor == "object") ? Object.entries(functor) : ""))
         // generator?
         if (isGenerator(functor)) functor = genToArray(functor)
 
         let ret = []
-        fns.forEach(fn => ret = ret.concat(functor.map(it => bS.getDefunThunk(fn)(lnum, stmtnum, [it]))))
+        for (let fn of fns) for (let it of functor) ret.push(yield bS.getDefunThunk(fn)(lnum, stmtnum, [it]))
         return ret
     })
 }},
 /** type: (a function) <*> (a functor)
- * Infix MAP
+ * INFIX MAP
  */
 "<$>" : {argc:2, f:function(lnum, stmtnum, args) {
     return bS.builtin.MAP.f(lnum, stmtnum, args)
 }},
 /** type: (a function/list of functions) <~> (a functor)
  * SEQUENTIAL CURRY-MAP
- * 
+ *
  * returns a list of functions curried with each element of the functor
  */
 "<~>" : {argc:2, f:function(lnum, stmtnum, args) {
@@ -1798,10 +1768,44 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
         if (isGenerator(functor)) functor = genToArray(functor)
         // single function?
         if (!Array.isArray(fns)) fns = [fns]
-                  
+
         let ret = []
         fns.forEach(fn => ret = ret.concat(functor.map(it => bS.builtin["~<"].f(lnum, stmtnum, [fn, it]))))
         return ret
+    })
+}},
+/** Writes to the serial device and blocks until a status code is returned
+ * @param device number (int), message (str)
+ * @return status code from the device.
+ */
+"CPUT" : {argc:2, f:function(lnum, stmtnum, args) {
+    return twoArg(lnum, stmtnum, args, (devnum, msg) => {
+        if (!isNumable(devnum)) throw lang.illegalType(lnum, "LH:"+Object.entries(devnum))
+        com.sendMessage(devnum, msg)
+        return com.getStatusCode(devnum)
+    })
+}},
+/** Reads the entire message (may be larger than 4096 bytes) from the serial device to the scratchpad memory
+ * @param device number (int), destination pointer (int)
+ * @return length of the message being read; specified memory will be filled with the actual message
+ */
+"CGET" : {argc:2, f:function(lnum, stmtnum, args) {
+    return twoArgNum(lnum, stmtnum, args, (devnum, ptr) => {
+        let msg = com.pullMessage(devnum)
+        let len = msg.length|0
+        for (let i = 0; i < len; i++) {
+            sys.poke(ptr + i, msg.charCodeAt(i))
+        }
+        return len
+    })
+}},
+/** Gets the status code of the serial device
+ * @param device number (int)
+ * @return status code 0..255
+ */
+"CSTA" : {argc:2, f:function(lnum, stmtnum, args) {
+    return oneArgNum(lnum, stmtnum, args, (devnum) => {
+        return com.getStatusCode(devnum)
     })
 }},
 "OPTIONDEBUG" : {f:function(lnum, stmtnum, args) {
@@ -1820,7 +1824,7 @@ if no arg text were given (e.g. "10 NEXT"), args will have zero length
     return oneArg(lnum, stmtnum, args, (it) => {
         println(monadToString(it))
     })
-}}, 
+}},
 "RESOLVE" : {debugonly:1, argc:1, f:function(lnum, stmtnum, args) {
     return oneArg(lnum, stmtnum, args, (it) => {
         if (isAST(it)) {
@@ -1906,7 +1910,7 @@ bF._opPrc = {
     // function call in itself has highest precedence
     "`":10, // MJOIN
     "^":20,
-    "*":30,"/":30,"\\":20,
+    "*":30,"/":30,"\\":30,
     "MOD":40,
     "+":50,"-":50,
     "NOT":60,"BNOT":60,
@@ -2273,14 +2277,14 @@ bF._tokenise = function(lnum, cmd) {
 bF._parserElaboration = function(lnum, ltokens, lstates) {
     let _debugprintElaboration = (!PROD) && true
     if (_debugprintElaboration) serial.println("@@ ELABORATION @@")
-    
+
     let tokens = cloneObject(ltokens)
     let states = cloneObject(lstates)
-    
+
     let k = 0
 
     // NOTE: malformed numbers (e.g. "_b3", "_", "__") must be re-marked as literal or syntax error
-    
+
     while (k < states.length) { // using while loop because array size will change during the execution
         // turn errenously checked as number back into a literal
         if (states[k] == "num" && !reNumber.test(tokens[k]))
@@ -2291,7 +2295,7 @@ bF._parserElaboration = function(lnum, ltokens, lstates) {
         // turn TRUE and FALSE into boolean
         else if ((tokens[k].toUpperCase() == "TRUE" || tokens[k].toUpperCase() == "FALSE") && states[k] == "paren")
             states[k] = "bool"
-        
+
         // decimalise hex/bin numbers (because Nashorn does not support binary literal)
         if (states[k] == "num") {
             if (tokens[k].toUpperCase().startsWith("0B")) {
@@ -2301,18 +2305,18 @@ bF._parserElaboration = function(lnum, ltokens, lstates) {
 
         k += 1
     }
-        
+
     k = 0; let l = states.length
     while (k < l) {
         let lookahead012 = tokens[k]+tokens[k+1]+tokens[k+2]
         let lookahead01 = tokens[k]+tokens[k+1]
-        
+
         // turn three consecutive ops into a trigraph
         if (k < states.length - 3 && states[k] == "op" && states[k+1] == "op" && states[k+2] == "op" && bF._opPrc[lookahead012]) {
             if (_debugprintElaboration) serial.println(`[ParserElaboration] Line ${lnum}: Trigraph (${lookahead012}) found starting from the ${lang.ord(k+1)} token of [${tokens}]`)
-            
+
             tokens[k] = lookahead012
-            
+
             // remove two future elements by splicing them
             let oldtkn = cloneObject(tokens)
             let oldsts = cloneObject(states)
@@ -2323,9 +2327,9 @@ bF._parserElaboration = function(lnum, ltokens, lstates) {
         // turn two consecutive ops into a digraph
         else if (k < states.length - 2 && states[k] == "op" && states[k+1] == "op" && bF._opPrc[lookahead01]) {
             if (_debugprintElaboration) serial.println(`[ParserElaboration] Line ${lnum}: Digraph (${lookahead01}) found starting from the ${lang.ord(k+1)} token of [${tokens}]`)
-            
+
             tokens[k] = lookahead01
-            
+
             // remove two future elements by splicing them
             let oldtkn = cloneObject(tokens)
             let oldsts = cloneObject(states)
@@ -2339,34 +2343,34 @@ bF._parserElaboration = function(lnum, ltokens, lstates) {
 
         k += 1
     }
-    
+
     return {"tokens":tokens, "states":states}
 }
 /**
  * Destructively transforms an AST (won't unpack capsulated trees by default)
- * 
+ *
  * To NOT modify the tree, make sure you're not modifying any properties of the object */
 bF._recurseApplyAST = function(tree, action) {
     if (!isAST(tree)) throw new BASICerror(`tree is not a AST (${tree})`)
-    
+
     if (tree.astLeaves !== undefined && tree.astLeaves[0] === undefined) {
         /*if (DBGON) {
             serial.println(`RECURSE astleaf`)
             serial.println(astToString(tree))
         }*/
-        
+
         return action(tree) || tree
     }
     else {
         let newLeaves = tree.astLeaves.map(it => bF._recurseApplyAST(it, action))
-        
+
         /*if (DBGON) {
             serial.println(`RECURSE ast`)
             serial.println(astToString(tree))
         }*/
-        
+
         let newTree = action(tree)
-        
+
         if (newTree !== undefined) {
             tree.astLnum = newTree.astLnum
             tree.astValue = newTree.astValue
@@ -2393,7 +2397,7 @@ bF._uncapAST = function(tree, action) {
             it.astType = capTree.astType
             it.astLeaves = capTree.astLeaves
         }
-        
+
         return action(it)
     })
     action(expr)
@@ -2406,8 +2410,8 @@ bF._uncapAST = function(tree, action) {
 
 line =
       linenumber , stmt , {":" , stmt}
-    | linenumber , "REM" , ? basically anything ? 
-linenumber = digits 
+    | linenumber , "REM" , ? basically anything ?
+linenumber = digits
 
 stmt =
       "REM" , ? anything ?
@@ -2417,7 +2421,7 @@ stmt =
     | "(" , stmt , ")"
     | expr ; (* if the statement is 'lit' and contains only one word, treat it as function_call
                 e.g. NEXT for FOR loop *)
-    
+
 expr = (* this basically blocks some funny attemps such as using DEFUN as anon function
           because everything is global in BASIC *)
       ? empty string ?
@@ -2430,46 +2434,46 @@ expr = (* this basically blocks some funny attemps such as using DEFUN as anon f
     | expr , op , expr
     | op_uni , expr
     | kywd , expr - "("
-    | function_call 
-    
-expr_sans_asgn = ? identical to expr except errors out whenever "=" is found ? 
-        
-ident_tuple = "[" , ident , {"," , ident} , "]" 
-    
+    | function_call
+
+expr_sans_asgn = ? identical to expr except errors out whenever "=" is found ?
+
+ident_tuple = "[" , ident , {"," , ident} , "]"
+
 function_call =
       ident , "(" , [expr , {argsep , expr} , [argsep]] , ")"
-    | ident , expr , {argsep , expr} , [argsep] 
-kywd = ? words that exists on the list of predefined function that are not operators ? 
-    
-(* don't bother looking at these, because you already know the stuff *)    
-    
-argsep = "," | ";" 
+    | ident , expr , {argsep , expr} , [argsep]
+kywd = ? words that exists on the list of predefined function that are not operators ?
+
+(* don't bother looking at these, because you already know the stuff *)
+
+argsep = "," | ";"
 ident = alph , [digits] ; (* variable and function names *)
 lit = alph , [digits] | num | string ; (* ident + numbers and string literals *)
 op = "^" | "*" | "/" | "\" | "MOD" | "+" | "-" | "<<" | ">>" | "<" | ">"
     | "<=" | "=<" | ">=" | "=>" | "==" | "<>" | "><" | "MIN" | "MAX" | "BAND" | "BXOR" | "BOR"
     | "AND" | "OR" | "TO" | "STEP" | "!" | "~" | "#" | "." | "$" | "&" | "~<" | "<$>" | "<*>"
-    | "<~>" | "~>" | ">>~" | ">>=" | "=" 
-op_uni = "-" | "+" | "NOT" | "BNOT" | "`" | "@" 
+    | "<~>" | "~>" | ">>~" | ">>=" | "="
+op_uni = "-" | "+" | "NOT" | "BNOT" | "`" | "@"
 
-alph = letter | letter , alph 
-digits = digit | digit , digits 
-hexdigits = hexdigit | hexdigit , hexdigits 
-bindigits = bindigit | bindigit , bindigits 
+alph = letter | letter , alph
+digits = digit | digit , digits
+hexdigits = hexdigit | hexdigit , hexdigits
+bindigits = bindigit | bindigit , bindigits
 num = digits | digits , "." , [digits] | "." , digits
-    | ("0x"|"0X") , hexdigits 
+    | ("0x"|"0X") , hexdigits
     | ("0b"|"0B") , bindigits ; (* sorry, no e-notation! *)
-visible = ? ASCII 0x20 to 0x7E ? 
-string = '"' , {visible} , '"' 
+visible = ? ASCII 0x20 to 0x7E ?
+string = '"' , {visible} , '"'
 
 letter = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K" | "L" | "M" | "N"
     | "O" | "P" | "Q" | "R" | "S" | "T" | "U" | "V" | "W" | "X" | "Y" | "Z" | "a" | "b"
     | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n" | "o" | "p"
-    | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" | "_" 
-digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" 
+    | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" | "_"
+digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
 hexdigit = "A" | "B" | "C" | "D" | "E" | "F" | "a" | "b" | "c" | "d" | "e" | "f" | "0" | "1"
-    | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" 
-bindigit = "0" | "1" 
+    | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+bindigit = "0" | "1"
 
 (* all possible token states: lit num op bool qot paren sep *)
 (* below are schematic of trees generated after parsing the statements *)
@@ -2542,7 +2546,7 @@ bF.parserPrintdbgline = function(icon, msg, lnum, recDepth) {
  */
 bF._parseTokens = function(lnum, tokens, states) {
     if (tokens.length !== states.length) throw Error("unmatched tokens and states length")
-    
+
     bF.parserPrintdbg2('Line ', lnum, tokens, states, 0)
 
     if (tokens.length !== states.length) throw lang.syntaxfehler(lnum)
@@ -2554,7 +2558,7 @@ bF._parseTokens = function(lnum, tokens, states) {
     let parenStart = -1
     let parenEnd = -1
     let seps = []
-    
+
     // scan for parens and (:)s
     for (let k = 0; k < tokens.length; k++) {
         // increase paren depth and mark paren start position
@@ -2571,17 +2575,17 @@ bF._parseTokens = function(lnum, tokens, states) {
         if (parenDepth == 0 && tokens[k] == ":" && states[k] == "seq")
             seps.push(k)
     }
-    
+
     let startPos = [0].concat(seps.map(k => k+1))
     let stmtPos = startPos.map((s,i) => {return{start:s, end:(seps[i] || tokens.length)}}) // use end of token position as separator position
-    
+
     return stmtPos.map((x,i) => {
         if (stmtPos.length > 1)
             bF.parserPrintdbgline('Line ', 'Statement #'+(i+1), lnum, 0)
-        
+
         // check for empty tokens
         if (x.end - x.start <= 0) throw new ParserError("Malformed Line")
-        
+
         let tree = bF._parseStmt(lnum,
             tokens.slice(x.start, x.end),
             states.slice(x.start, x.end),
@@ -2788,14 +2792,15 @@ bF._parseStmt = function(lnum, tokens, states, recDepth) {
     /*************************************************************************/
 
     // ## case for:
-    //    | expr 
+    //    | expr
     try {
         bF.parserPrintdbgline('$', 'Trying Expression Call...', lnum, recDepth)
         return bF._parseExpr(lnum, tokens, states, recDepth + 1)
     }
     catch (e) {
         bF.parserPrintdbgline('$', 'Error!', lnum, recDepth)
-        throw new ParserError("Statement cannot be parsed in "+lnum+": "+e.stack)
+        serial.printerr(e.stack)
+        throw new ParserError("Statement cannot be parsed in "+lnum+": "+e)
     }
 
     /*************************************************************************/
@@ -2814,7 +2819,7 @@ expr = (* this basically blocks some funny attemps such as using DEFUN as anon f
     | expr , op , expr
     | op_uni , expr
     | kywd , expr - "("
-    | function_call 
+    | function_call
 
  * @return: BasicAST
  */
@@ -2863,7 +2868,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
     let curlyStart = -1
     let curlyEnd = -1
     let uptkn = ""
-    
+
     // Scan for unmatched parens and mark off the right operator we must deal with
     // every function_call need to re-scan because it is recursively called
     for (let k = 0; k < tokens.length; k++) {
@@ -2887,11 +2892,11 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
             if (curlyEnd == -1 && curlyDepth == 1) curlyEnd = k
             curlyDepth -= 1
         }
-        
+
         // determine the right operator to deal with
         if (parenDepth == 0 && curlyDepth == 0) {
             let uptkn = tokens[k].toUpperCase()
-            
+
             if (states[k] == "op" && bF.isSemanticLiteral(tokens[k-1], states[k-1]) &&
                     ((bF._opPrc[uptkn] > topmostOpPrc) ||
                         (!bF._opRh[uptkn] && bF._opPrc[uptkn] == topmostOpPrc))
@@ -2908,7 +2913,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
     if (curlyDepth != 0) throw lang.syntaxfehler(lnum, lang.unmatchedBrackets)
 
     /*************************************************************************/
-    
+
     // ## case for:
     //    | ident_tuple
     try {
@@ -2920,7 +2925,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
         if (!(e instanceof ParserError)) throw e
         bF.parserPrintdbgline('e', 'It was NOT!', lnum, recDepth)
     }
-    
+
     /*************************************************************************/
 
     // ## case for:
@@ -2929,10 +2934,10 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
         bF.parserPrintdbgline('e', "Array", lnum, recDepth)
         return bF._parseArrayLiteral(lnum, tokens, states, recDepth + 1)
     }
-    
+
     /*************************************************************************/
 
-    
+
     // ## case for:
     //    | "(" , [expr] , ")"
     if (parenStart == 0 && parenEnd == tokens.length - 1) {
@@ -2972,7 +2977,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
         if (!(e instanceof ParserError)) throw e
         bF.parserPrintdbgline('e', 'It was NOT!', lnum, recDepth)
     }
-    
+
     /*************************************************************************/
 
     // ## case for:
@@ -3021,7 +3026,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
 
         return treeHead
     }
-    
+
     /*************************************************************************/
 
     // ## case for:
@@ -3037,7 +3042,7 @@ bF._parseExpr = function(lnum, tokens, states, recDepth, ifMode) {
     /*************************************************************************/
 
     // ## case for:
-    //    | function_call 
+    //    | function_call
     if (topmostOp === undefined) { // don't remove this IF statement!
         try {
             bF.parserPrintdbgline('e', "Trying Function Call...", lnum, recDepth)
@@ -3062,7 +3067,7 @@ bF._parseArrayLiteral = function(lnum, tokens, states, recDepth) {
     bF.parserPrintdbg2('{', lnum, tokens, states, recDepth)
 
     /*************************************************************************/
-    
+
     let parenDepth = 0
     let parenStart = -1
     let parenEnd = -1
@@ -3104,21 +3109,21 @@ bF._parseArrayLiteral = function(lnum, tokens, states, recDepth) {
     // unmatched brackets, duh!
     if (curlyDepth != 0) throw lang.syntaxfehler(lnum, lang.unmatchedBrackets)
     if (curlyStart == -1) throw new ParserError("not an array")
-    
+
     /*************************************************************************/
 
     bF.parserPrintdbgline('{', `curlyStart=${curlyStart}, curlyEnd=${curlyEnd}, argSeps=${argSeps}`, lnum, recDepth)
-    
+
     let argStartPos = [1].concat(argSeps.map(k => k+1))
     let argPos = argStartPos.map((s,i) => {return{start:s, end:(argSeps[i] || curlyEnd)}}) // use end of token position as separator position
 
     bF.parserPrintdbgline("{", "argPos = "+argPos.map(it=>`${it.start}/${it.end}`), lnum, recDepth)
-    
+
     let treeHead = new BasicAST()
     treeHead.astLnum = lnum
     treeHead.astValue = "ARRAY CONSTRUCTOR"
     treeHead.astType = "function"
-    
+
     if (curlyStart == 0 && curlyEnd == 1) {
         treeHead.astLeaves = []
     }
@@ -3128,7 +3133,7 @@ bF._parseArrayLiteral = function(lnum, tokens, states, recDepth) {
 
             // check for empty tokens
             if (x.end - x.start < 0) throw new lang.syntaxfehler(lnum)
-            
+
             return bF._parseExpr(lnum,
                 tokens.slice(x.start, x.end),
                 states.slice(x.start, x.end),
@@ -3136,9 +3141,9 @@ bF._parseArrayLiteral = function(lnum, tokens, states, recDepth) {
             )}
         )
     }
-    
+
     return treeHead
-    
+
 }
 /** Parses following EBNF rule:
       "IF" , expr_sans_asgn , "THEN" , stmt , ["ELSE" , stmt]
@@ -3234,36 +3239,36 @@ bF._parseForLoop = function(lnum, tokens, states, recDepth) {
 
     let headTkn = tokens[0].toUpperCase()
     let headSta = states[0]
-    
+
     let treeHead = new BasicAST()
     treeHead.astLnum = lnum
 
     // ## case for:
     //    ("FOR"|"FOREACH") , expr
     if (("FOR" == headTkn || "FOREACH" == headTkn) && "lit" == headSta) {
-        
+
         treeHead.astValue = headTkn
         treeHead.astType = "function"
-        
+
         treeHead.astLeaves[0] = bF._parseExpr(lnum,
-            tokens.slice(1),                                  
+            tokens.slice(1),
             states.slice(1),
             recDepth + 1
         )
-        
+
         return treeHead
     }
 
     throw new ParserError("not an FOR/FOREACH expression")
-    
+
 } // END of FOR
 /** Parses following EBNF rule:
-ident_tuple = "[" , ident , ["," , ident] , "]" 
+ident_tuple = "[" , ident , ["," , ident] , "]"
  * @return: BasicAST
  */
 bF._parseTuple = function(lnum, tokens, states, recDepth) {
     bF.parserPrintdbg2(']', lnum, tokens, states, recDepth)
-    
+
     /*************************************************************************/
 
     let parenDepth = 0
@@ -3284,7 +3289,7 @@ bF._parseTuple = function(lnum, tokens, states, recDepth) {
             if (parenEnd == -1 && parenDepth == 1) parenEnd = k
             parenDepth -= 1
         }
-        
+
         // where are the argument separators
         if (parenDepth == 1 && parenEnd == -1 && states[k] == "sep")
             argSeps.push(k)
@@ -3298,9 +3303,9 @@ bF._parseTuple = function(lnum, tokens, states, recDepth) {
 
     if (parenStart != 0 || parenEnd != tokens.length - 1)
         throw new ParserError("not a Tuple expression")
-    
+
     /*************************************************************************/
-    
+
     let treeHead = new BasicAST()
     treeHead.astLnum = lnum
     treeHead.astValue = undefined
@@ -3312,13 +3317,13 @@ bF._parseTuple = function(lnum, tokens, states, recDepth) {
     bF.parserPrintdbgline(']', 'Tuple comma position: '+defunArgDeclSeps, lnum, recDepth)
 
     treeHead.astLeaves = defunArgDeclSeps.map(i=>bF._parseIdent(lnum, [tokens[i]], [states[i]], recDepth + 1))
-    
+
     return treeHead
 }
 /** Parses following EBNF rule:
 function_call =
       ident , "(" , [expr , {argsep , expr} , [argsep]] , ")"
-    | ident , expr , {argsep , expr} , [argsep] 
+    | ident , expr , {argsep , expr} , [argsep]
  * @return: BasicAST
  */
 bF._parseFunctionCall = function(lnum, tokens, states, recDepth) {
@@ -3333,7 +3338,7 @@ bF._parseFunctionCall = function(lnum, tokens, states, recDepth) {
     let _argsepsOnLevelOne = [] // argseps collected when parenDepth == 1
     let currentParenMode = [] // a stack; must be able to distinguish different kinds of parens as closures use [ this paren ]
     let depthsOfRoundParen = []
-    
+
     // Scan for unmatched parens and mark off the right operator we must deal with
     // every function_call need to re-scan because it is recursively called
     for (let k = 0; k < tokens.length; k++) {
@@ -3347,7 +3352,7 @@ bF._parseFunctionCall = function(lnum, tokens, states, recDepth) {
         else if (bF._isParenClose(tokens[k]) && states[k] == "paren") {
             if (!bF._isMatchingParen(currentParenMode[0], tokens[k]))
                 throw lang.syntaxfehler(lnum, `Opening paren: ${currentParenMode[0]}, closing paren: ${tokens[k]}`)
-            
+
             if (parenEnd == -1 && parenDepth == 1) parenEnd = k
             if (currentParenMode[0] == '(') depthsOfRoundParen.pop()
             parenDepth -= 1; currentParenMode.shift()
@@ -3367,12 +3372,12 @@ bF._parseFunctionCall = function(lnum, tokens, states, recDepth) {
     // this prevents "RND(~~)*K" to be parsed as [RND, (~~)*K]
 
     bF.parserPrintdbgline("F", `parenStart: ${parenStart}, parenEnd: ${parenEnd}`, lnum, recDepth)
-    
+
     /*************************************************************************/
 
     // ## case for:
     //      ident , "(" , [expr , {argsep , expr} , [argsep]] , ")"
-    //    | ident , expr , {argsep , expr} , [argsep] 
+    //    | ident , expr , {argsep , expr} , [argsep]
     bF.parserPrintdbgline("F", `Function Call (parenUsed: ${parenUsed})`, lnum, recDepth)
 
     let treeHead = new BasicAST()
@@ -3460,9 +3465,9 @@ bF._findDeBruijnIndex = function(varname, offset) {
 /**
  * @return: BasicAST
  */
-bF._pruneTree = function(lnum, tree, recDepth) {    
+bF._pruneTree = function(lnum, tree, recDepth) {
     if (tree === undefined) return
-    
+
     if (DBGON) {
         serial.println("[Parser.PRUNE] pruning following subtree, lambdaBoundVars = "+Object.entries(lambdaBoundVars)) // theLambdaBoundVars() were not formatted for this use case!
         serial.println(astToString(tree))
@@ -3471,16 +3476,16 @@ bF._pruneTree = function(lnum, tree, recDepth) {
             serial.println(astToString(tree.astValue))
         }
     }
-    
+
     let defunName = undefined
-    
+
     // catch all the bound variables for function definition
     if (tree.astType == "op" && tree.astValue == "~>" || tree.astType == "function" && tree.astValue == "DEFUN") {
-        
+
         let nameTree = tree.astLeaves[0]
         if (tree.astValue == "DEFUN") {
             defunName = nameTree.astValue
-            
+
             if (DBGON) {
                 serial.println("[Parser.PRUNE.~>] met DEFUN, function name: "+defunName)
             }
@@ -3489,9 +3494,9 @@ bF._pruneTree = function(lnum, tree, recDepth) {
             if (it.astType !== "lit") throw new ParserError("Malformed bound variable for function definition; tree:\n"+astToString(nameTree))
             return it.astValue
         })
-        
+
         lambdaBoundVars.unshift(vars)
-        
+
         if (DBGON) {
             serial.println("[Parser.PRUNE.~>] added new bound variables: "+Object.entries(lambdaBoundVars))
         }
@@ -3511,53 +3516,53 @@ bF._pruneTree = function(lnum, tree, recDepth) {
         tree.astType = "num"
         tree.astLeaves = []
     }
-    
-    
+
+
     // depth-first run
     if (tree.astLeaves[0] != undefined) {
         tree.astLeaves.forEach(it => bF._pruneTree(lnum, it, recDepth + 1))
     }
-    
-    
+
+
     if (tree.astType == "op" && tree.astValue == "~>" || tree.astType == "function" && tree.astValue == "DEFUN") {
-        
+
         if (tree.astLeaves.length !== 2) throw lang.syntaxfehler(lnum, tree.astLeaves.length+lang.aG)
-        
+
         let nameTree = tree.astLeaves[0]
         let exprTree = tree.astLeaves[1]
-        
+
         // test print new tree
         if (DBGON) {
             serial.println("[Parser.PRUNE.~>] closure bound variables: "+Object.entries(lambdaBoundVars))
         }
-        
+
         // rename the parameters
         bF._recurseApplyAST(exprTree, (it) => {
-            if (it.astType == "lit" || it.astType == "function") {                
+            if (it.astType == "lit" || it.astType == "function") {
                 // check if parameter name is valid
                 // if the name is invalid, regard it as a global variable (i.e. do nothing)
                 try {
                     let dbi = bF._findDeBruijnIndex(it.astValue)
-                    
+
                     if (DBGON) {
                         serial.println(`index for ${it.astValue}: ${dbi}`)
                     }
-                    
-                    
+
+
                     it.astValue = dbi
                     it.astType = "defun_args"
                 }
                 catch (_) {}
             }
         })
-        
+
         tree.astType = "usrdefun"
         tree.astValue = exprTree
         tree.astLeaves = []
-        
+
         lambdaBoundVars.shift()
     }
-    
+
     // for DEFUNs, build assign tree such that:
     //    DEFUN F lambda
     // turns into:
@@ -3567,20 +3572,20 @@ bF._pruneTree = function(lnum, tree, recDepth) {
         nameTree.astLnum = tree.astLnum
         nameTree.astType = "lit"
         nameTree.astValue = defunName
-        
+
         let newTree = new BasicAST()
         newTree.astLnum = tree.astLnum
         newTree.astType = "op"
         newTree.astValue = "="
         newTree.astLeaves = [nameTree, tree]
-        
+
         tree = newTree
-        
+
         if (DBGON) {
             serial.println(`[Parser.PRUNE] has DEFUN, function name: ${defunName}`)
         }
     }
-    
+
     if (DBGON) {
         serial.println("[Parser.PRUNE] pruned subtree:")
         serial.println(astToString(tree))
@@ -3588,10 +3593,10 @@ bF._pruneTree = function(lnum, tree, recDepth) {
             serial.println("[Parser.PRUNE] unpacking astValue:")
             serial.println(astToString(tree.astValue))
         }
-        
+
         serial.println("======================================================\n")
     }
-    
+
     return tree
 }
 
@@ -3632,43 +3637,43 @@ bF._makeRunnableFunctionFromExprTree = function(lnum, stmtnum, expression, args,
         return [JStoBASICtype(rit), rit]
     })
     lambdaBoundVars.unshift(defunArgs)
-    
+
     if (_debugExec) {
         serial.println(recWedge+"usrdefun dereference")
         serial.println(recWedge+"usrdefun dereference function: ")
         serial.println(astToString(expression))
         serial.println(recWedge+"usrdefun dereference bound vars: "+theLambdaBoundVars())
     }
-    
+
     // insert bound variables to its places
     let bindVar = function(tree, recDepth) {
         bF._recurseApplyAST(tree, it => {
-            
+
             if (_debugExec) {
                 serial.println(recWedge+`usrdefun${recDepth} trying to bind some variables to:`)
                 serial.println(astToString(it))
             }
-            
+
             if (it.astType == "defun_args") {
                 let recIndex = it.astValue[0] - recDepth
                 let varIndex = it.astValue[1]
-                
+
                 if (_debugExec) {
                     serial.println(recWedge+`usrdefun${recDepth} bindvar d(${recIndex},${varIndex})`)
                 }
-                
+
                 let theVariable = undefined
                 try {
                     theVariable = lambdaBoundVars[recIndex][varIndex]
                 }
                 catch (e0) {}
-                
+
                 // this will make partial applying work, but completely remove the ability of catching errors...
                 if (theVariable !== undefined) {
                     it.astValue = theVariable[1]
                     it.astType = theVariable[0]
                 }
-                
+
                 if (_debugExec) {
                     serial.println(recWedge+`usrdefun${recDepth} the bindvar: ${theVariable}`)
                     serial.println(recWedge+`usrdefun${recDepth} modified tree:`)
@@ -3681,13 +3686,13 @@ bF._makeRunnableFunctionFromExprTree = function(lnum, stmtnum, expression, args,
             }
         })
     };bindVar(expression, 0)
-    
-    
+
+
     if (_debugExec) {
         serial.println(recWedge+"usrdefun dereference final tree:")
         serial.println(astToString(expression))
     }
-    
+
     return bS.getDefunThunk(expression, true)
 }
 /**
@@ -3698,19 +3703,28 @@ bF._makeRunnableFunctionFromExprTree = function(lnum, stmtnum, expression, args,
  * @return syntaxTreeReturnObject if recursion is escaped
  */
 bF._troNOP = function(lnum, stmtnum) { return new SyntaxTreeReturnObj("null", undefined, [lnum, stmtnum+1]) }
-bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
+bF._executeAll = function*(lnum, stmtnum, trees, recDepth) {
+    let ret = []
+    for (let it of trees) ret.push(yield bF._executeSyntaxTree(lnum, stmtnum, it, recDepth))
+    return ret
+}
+bF._executeSyntaxTree = function*(lnum, stmtnum, syntaxTree, recDepth) {
+    // so that even a runaway recursion can be stopped, and won't freeze the web page
+    if (con.breakpending()) throw lang.userBreak
+    if (sys.timesup()) yield sys.nextslice()
+
     if (syntaxTree == undefined) return bF._troNOP(lnum, stmtnum)
     if (syntaxTree.astLeaves === undefined && syntaxTree.astValue === undefined) {
         throw new BASICerror("not a syntax tree")
     }
-    
+
     if (lnum === undefined || stmtnum === undefined) throw Error(`Line or statement number is undefined: (${lnum},${stmtnum})`)
 
     let _debugExec = (!PROD) && true
     let _debugPrintCurrentLine = (!PROD) && true
     let recWedge = ">".repeat(recDepth+1) + " "
     let tearLine = "\n  =====ExecSyntaxTree=====  "+("<".repeat(recDepth+1))+"\n"
-    
+
     if (_debugExec || _debugPrintCurrentLine) serial.println(recWedge+`@@ EXECUTE ${lnum}:${stmtnum} @@`)
     if (_debugPrintCurrentLine) {
         serial.println("Syntax Tree in "+lnum+":")
@@ -3721,15 +3735,15 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
     // do NOT substitute (syntaxTree.astType == "usrdefun") with isAST; doing so will break (=) operator
     // calling usrdefun without any args will make leaves[0] to be null-node but not undefined
     // funseq-monad will be dealt with on (func === undefined) branch
-    
+
     if (syntaxTree.astValue == undefined && syntaxTree.mVal == undefined) { // empty meaningless parens
         if (syntaxTree.astLeaves.length > 1) throw Error("WTF")
-        return bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth)
+        return yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth)
     }
     // array indexing in the tree (caused by indexing array within recursive DEFUN)
     else if (syntaxTree.astType == "array" && syntaxTree.astLeaves[0] !== undefined) {
         let indexer = bS.getArrayIndexFun(lnum, stmtnum, "substituted array", syntaxTree.astValue)
-        let args = syntaxTree.astLeaves.map(it => bF._executeSyntaxTree(lnum, stmtnum, it, recDepth + 1))
+        let args = yield bF._executeAll(lnum, stmtnum, syntaxTree.astLeaves, recDepth + 1)
         let retVal = indexer(lnum, stmtnum, args)
         if (_debugExec) serial.println(recWedge+`indexing substituted array(${Object.entries(args)}) = ${Object.entries(retVal)}`)
         return new SyntaxTreeReturnObj(
@@ -3756,7 +3770,7 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
                 ? bF._makeRunnableFunctionFromExprTree(
                     lnum, stmtnum,
                     cloneObject(syntaxTree.astValue),
-                    syntaxTree.astLeaves.map(it => bF._executeSyntaxTree(lnum, stmtnum, it, recDepth + 1)), // the args
+                    yield bF._executeAll(lnum, stmtnum, syntaxTree.astLeaves, recDepth + 1), // the args
                     recDepth, _debugExec, recWedge
                 )
             : (bS.builtin[funcName] === undefined)
@@ -3768,7 +3782,7 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
 
         if ("IF" == funcName) {
             if (syntaxTree.astLeaves.length != 2 && syntaxTree.astLeaves.length != 3) throw lang.syntaxfehler(lnum)
-            var testedval = bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
+            var testedval = yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
 
             if (_debugExec) {
                 serial.println(recWedge+"testedval:")
@@ -3781,27 +3795,26 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
                 var iftest = bS.builtin["TEST"].f(lnum, stmtnum, [testedval])
 
                 let r = (!iftest && syntaxTree.astLeaves[2] !== undefined) ?
-                        bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[2], recDepth + 1)
+                        yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[2], recDepth + 1)
                     : (iftest) ?
-                        bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[1], recDepth + 1)
+                        yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[1], recDepth + 1)
                     : bF._troNOP(lnum, stmtnum)
-                
+
                 if (_debugExec) serial.println(tearLine)
                 return r
             }
             catch (e) {
-                serial.printerr(`${e}\n${e.stack || "Stack trace undefined"}`)
                 throw lang.errorinline(lnum, "TEST", e)
             }
         }
         else if ("ON" == funcName) {
             if (syntaxTree.astLeaves.length < 3) throw lang.badFunctionCallFormat(lnum)
 
-            let testValue = bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
+            let testValue = yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
             let functionName = syntaxTree.astLeaves[1].astValue
             let arrays = []
             for (let k = 2; k < syntaxTree.astLeaves.length; k++)
-                arrays.push(bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[k], recDepth + 1))
+                arrays.push(yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[k], recDepth + 1))
 
             try  {
                 let r = bS.builtin["ON"].f(lnum, stmtnum, [functionName, testValue].concat(arrays))
@@ -3810,19 +3823,18 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
                 return r2
             }
             catch (e) {
-                serial.printerr(`${e}\n${e.stack || "Stack trace undefined"}`)
                 throw lang.errorinline(lnum, "ON error", e)
             }
         }
         else {
-            let args = syntaxTree.astLeaves.map(it => bF._executeSyntaxTree(lnum, stmtnum, it, recDepth + 1))
-            
+            let args = yield bF._executeAll(lnum, stmtnum, syntaxTree.astLeaves, recDepth + 1)
+
             if (_debugExec) {
                 serial.println(recWedge+`fn caller: "${callerHash}"`)
                 serial.println(recWedge+`fn call name: "${funcName}"`)
                 serial.println(recWedge+"fn call args: "+(args.map(it => (it == undefined) ? it : (it.troType+" "+it.troValue)).join(", ")))
             }
-                        
+
             // func not in builtins (e.g. array access, user-defined function defuns)
             if (func === undefined) {
                 var someVar = bS.vars[funcName]
@@ -3852,7 +3864,7 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
                     throw lang.syntaxfehler(lnum, funcName + " is not a function or an array")
                 }
             }
-            
+
             // call whatever the 'func' has whether it's builtin or we just made shit up right above
             if (func === undefined) {
                 serial.printerr(lnum+` ${funcName} is undefined`)
@@ -3860,20 +3872,21 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
             }
 
             let funcCallResult = func(lnum, stmtnum, args, syntaxTree.astSeps)
-            
+            if (isPending(funcCallResult)) funcCallResult = yield funcCallResult
+
             if (funcCallResult instanceof SyntaxTreeReturnObj) return funcCallResult
-            
+
             let retVal = (funcCallResult instanceof JumpObj) ? funcCallResult.jmpReturningValue : funcCallResult
-            
+
             let theRealRet = new SyntaxTreeReturnObj(
                 JStoBASICtype(retVal),
                 retVal,
                 (funcCallResult instanceof JumpObj) ? funcCallResult.jmpNext : [lnum, stmtnum + 1]
             )
-            
+
             // unregister variables
             if (lambdaBoundVarsAppended) lambdaBoundVars.shift()
-            
+
             if (_debugExec) serial.println(tearLine)
             return theRealRet
         }
@@ -3911,7 +3924,7 @@ bF._executeSyntaxTree = function(lnum, stmtnum, syntaxTree, recDepth) {
     }
     else if (syntaxTree.astType == "null") {
         if (_debugExec) serial.println(recWedge+"null")
-        let r = bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
+        let r = yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree.astLeaves[0], recDepth + 1)
         if (_debugExec) serial.println(tearLine)
         return r
     }
@@ -3940,7 +3953,7 @@ bF._interpretLine = function(lnum, cmd) {
     let newtoks = bF._parserElaboration(lnum, tokens, states)
     tokens = newtoks.tokens
     states = newtoks.states
-    
+
     // PARSING (SYNTAX ANALYSIS)
     let syntaxTrees = bF._parseTokens(lnum, tokens, states).map(it => {
         if (lambdaBoundVars.length != 0)
@@ -3958,19 +3971,21 @@ bF._interpretLine = function(lnum, cmd) {
     return syntaxTrees
 } // end INTERPRETLINE
 // @return [next line number, next statement number]
-bF._executeAndGet = function(lnum, stmtnum, syntaxTree) {
+bF._executeAndGet = function*(lnum, stmtnum, syntaxTree) {
     if (lnum === undefined || stmtnum === undefined) throw Error(`Line or statement number is undefined: (${lnum},${stmtnum})`)
 
     // EXECUTE
     try {
         if (lambdaBoundVars.length != 0) throw new BASICerror()
-        var execResult = bF._executeSyntaxTree(lnum, stmtnum, syntaxTree, 0)
+        var execResult = yield bF._executeSyntaxTree(lnum, stmtnum, syntaxTree, 0)
 
         if (DBGON) serial.println(`Line ${lnum} TRO: ${Object.entries(execResult)}`)
 
         return execResult.troNextLine
     }
     catch (e) {
+        if (e === lang.userBreak) throw e
+        if (e instanceof RangeError && /call stack|recursion/.test(e.message)) e = lang.stackOverflow(lnum)
         serial.printerr(`ERROR on ${lnum}:${stmtnum} -- PARSE TREE:\n${astToString(syntaxTree)}\nERROR CONTENTS:\n${e}\n${e.stack || "Stack trace undefined"}`)
         throw e
     }
@@ -4005,7 +4020,7 @@ bF.system = function(args) { // SYSTEM function
     tbasexit = true
 }
 bF.new = function(args) { // NEW function
-    if (args) cmdbuf = []
+    if (args) { cmdbuf = []; cmdbufMemFootPrint = 0 }
     bS.vars = initBvars()
     gotoLabels = {}
     lambdaBoundVars = []
@@ -4055,7 +4070,7 @@ bF.troff = function(args) {
 }
 bF.delete = function(args) {
     if (args.length != 2 && args.length != 3) throw lang.syntaxfehler()
-    
+
     // stupid Javascript can't even Array.prototype.remove(int)
     let start = 0; let end = 0
     if (args.length == 2) {
@@ -4068,7 +4083,7 @@ bF.delete = function(args) {
         start = args[1]|0
         end = args[2]|0
     }
-    
+
     let newcmdbuf = []
     cmdbuf.forEach((v,i) => {if (i < start || i > end) newcmdbuf[i]=v})
     cmdbuf = newcmdbuf
@@ -4077,24 +4092,27 @@ bF.cls = function(args) {
     con.clear()
 }
 bF.prescanStmts = ["DATA","LABEL"]
-bF.run = function(args) { // RUN function
+bF.run = function*(args) { // RUN function
     bF.new(false)
 
     let programTrees = []
     // pre-build the trees
     prescan = true
-    cmdbuf.forEach((linestr, linenum) => {
+    for (let linenum = 0; linenum < cmdbuf.length; linenum++) {
+        let linestr = cmdbuf[linenum]
+        if (linestr === undefined) continue
         let trees = bF._interpretLine(linenum, linestr.trim())
         programTrees[linenum] = trees
         // do prescan job (data, label, etc)
         if (trees !== undefined) {
-            trees.forEach((t, i) => {
+            for (let i = 0; i < trees.length; i++) {
+                let t = trees[i]
                 if (t !== undefined && bF.prescanStmts.includes(t.astValue)) {
-                    bF._executeAndGet(linenum, i, t)
+                    yield bF._executeAndGet(linenum, i, t)
                 }
-            })
+            }
         }
-    })
+    }
     prescan = false
 
     if (!PROD && DBGON) {
@@ -4117,9 +4135,14 @@ bF.run = function(args) { // RUN function
             tree = (programTrees[lnum] !== undefined) ? programTrees[lnum][stmtnum] : undefined
 
             if (tree !== undefined) {
-                let nextObj = bF._executeAndGet(lnum, stmtnum, tree)
-                lnum = nextObj[0]
-                stmtnum = nextObj[1]
+                try {
+                    let nextObj = yield bF._executeAndGet(lnum, stmtnum, tree)
+                    lnum = nextObj[0]
+                    stmtnum = nextObj[1]
+                }
+                catch (e) {
+                    if (e !== lang.userBreak) throw e // else: caught by hitterminate() below
+                }
             }
             else {
                 lnum += 1
@@ -4130,6 +4153,7 @@ bF.run = function(args) { // RUN function
             lnum += 1
         }
         if (lnum < 0) throw lang.badNumberFormat
+        if (sys.timesup()) yield sys.nextslice()
         if (con.hitterminate()) {
             println("Break in "+oldnum)
             break
@@ -4137,43 +4161,57 @@ bF.run = function(args) { // RUN function
     } while (lnum < cmdbuf.length)
     con.resetkeybuf()
 }
-bF.save = function(args) { // SAVE function
-    if (args[1] === undefined) throw lang.missingOperand
-    if (!args[1].toUpperCase().endsWith(".BAS"))
-        args[1] += ".bas"
-    fs.open(args[1], "W")
+// file name is everything after the command, optionally quoted
+bF._filenameFrom = function(args) {
+    return args.slice(1).join(" ").trim().replace(/^"(.*)"$/, "$1")
+}
+bF._programText = function() {
     var sb = ""
     cmdbuf.forEach((v, i) => sb += i+" "+v+"\n")
-    fs.write(sb)
+    return sb
+}
+// Replaces the program with the given text. An indented line without a line number continues the line above, as that's
+// how the manual folds the long ones
+bF._setProgram = function(prg) {
+    let newcmdbuf = []
+    let lnum = undefined
+    prg.split(/\r?\n/).forEach((line) => {
+        if (line.trim() === "") return
+        let m = line.match(/^\s*([0-9]+)(?:\s(.*))?$/)
+        if (m !== null) {
+            lnum = m[1]|0
+            newcmdbuf[lnum] = m[2] || ""
+        }
+        else if (lnum !== undefined && /^\s/.test(line))
+            newcmdbuf[lnum] += " "+line.trim()
+        else
+            throw lang.syntaxfehler(undefined, "line without a line number: "+line)
+    })
+    cmdbuf = newcmdbuf
+    cmdbufMemFootPrint = 0
+    cmdbuf.forEach((v, i) => cmdbufMemFootPrint += ("" + i).length + 1 + v.length)
+}
+bF.save = function(args) { // SAVE function
+    let path = bF._filenameFrom(args)
+    if (path === "") throw lang.missingOperand
+    if (!path.toUpperCase().endsWith(".BAS"))
+        path += ".bas"
+    files.write(path, bF._programText())
 }
 bF.load = function(args) { // LOAD function
-    if (args[1] === undefined) throw lang.missingOperand
-    var fileOpened = fs.open(args[1], "R")
-    
-        
+    let path = bF._filenameFrom(args)
+    if (path === "") throw lang.missingOperand
+
     if (replUsrConfirmed || cmdbuf.length == 0) {
-        if (!fileOpened) {
-            fileOpened = fs.open(args[1]+".BAS", "R")
-        }
-        if (!fileOpened) {
-            fileOpened = fs.open(args[1]+".bas", "R")
-        }
-        if (!fileOpened) {
-            throw lang.noSuchFile
-            return
-        }
-        var prg = fs.readAll()
+        let prg = files.read(path)
+        if (prg === undefined) prg = files.read(path+".bas")
+        if (prg === undefined) throw lang.noSuchFile(path)
 
         // reset the environment
         bF.new(true)
 
         // read the source
-        prg.split('\n').forEach((line) => {
-            var i = line.indexOf(" ")
-            var lnum = line.slice(0, i)
-            if (isNaN(lnum)) throw lang.illegalType()
-            cmdbuf[lnum] = line.slice(i + 1, line.length)
-        })
+        bF._setProgram(prg)
     }
     else {
         replCmdBuf = ["load"].concat(args)
@@ -4183,59 +4221,67 @@ bF.load = function(args) { // LOAD function
 bF.yes = function() {
     if (replCmdBuf.length > 0) {
         replUsrConfirmed = true
-        
-        bF[replCmdBuf[0].toLowerCase()](replCmdBuf.slice(1, replCmdBuf.length))
-        
-        replCmdBuf = []
-        replUsrConfirmed = false
+
+        try {
+            bF[replCmdBuf[0].toLowerCase()](replCmdBuf.slice(1, replCmdBuf.length))
+        }
+        finally {
+            replCmdBuf = []
+            replUsrConfirmed = false
+        }
     }
     else {
         throw lang.syntaxfehler("interactive", "nothing to confirm!")
     }
 }
 bF.catalog = function(args) { // CATALOG function
-    if (args[1] === undefined) args[1] = "\\"
-    var pathOpened = fs.open(args[1], 'R')
-    if (!pathOpened) {
-        throw lang.noSuchFile
-        return
-    }
-    var port = _BIOS.FIRST_BOOTABLE_PORT[0]
-    com.sendMessage(port, "LIST")
-    println(com.pullMessage(port))
+    let names = files.list()
+    let width = Math.max(...names.map(it => it.length)) + 2
+    let cols = Math.max(1, con.getmaxyx()[1] / width | 0)
+    for (let i = 0; i < names.length; i += cols)
+        println(names.slice(i, i + cols).map(it => it.padEnd(width)).join("").trimEnd())
 }
-
-/*if (exec_args !== undefined && exec_args[1] !== undefined) {
-    bF.load(["load", exec_args[1]])
-    try {
-        bF.run()
-        return 0
-    }
-    catch (e) {
-        serial.printerr(`${e}\n${e.stack || "Stack trace undefined"}`)
-        println(`${e}`)
-    }
-}
+// commands that don't care about what the program currently is
+bF._nonProgramCmds = ["catalog","cls","new","system","troff","tron"]
+Object.freeze(bF)
 
 while (!tbasexit) {
-    var line = sys.read().trim()
+    var line = yield sys.read(true)
+    if (line === undefined) { // Ctrl-C
+        con.hitterminate()
+        continue
+    }
+    line = line.trim()
 
-    cmdbufMemFootPrint += line.length
+    // the program pane of the web page and the cmdbuf are the same program
+    let paneError = undefined
+    let paneText = editor.take()
+    if (paneText !== undefined) {
+        try { bF._setProgram(paneText) }
+        catch (e) { paneError = e }
+    }
+    let oldProgram = bF._programText()
+    let cmd = line.split(" ")
+    let cmdname = cmd[0].toLowerCase()
 
     if (reLineNum.test(line)) {
-        var i = line.indexOf(" ")
-        cmdbuf[line.slice(0, i)] = line.slice(i + 1, line.length)
+        if (paneError !== undefined) println(`${paneError}`)
+        else {
+            cmdbufMemFootPrint += line.length
+            var i = line.indexOf(" ")
+            cmdbuf[line.slice(0, i)] = line.slice(i + 1, line.length)
+        }
     }
     else if (line.length > 0) {
-        cmdbufMemFootPrint -= line.length
-        var cmd = line.split(" ")
-        if (bF[cmd[0].toLowerCase()] === undefined) {
-            serial.printerr("Unknown command: "+cmd[0].toLowerCase())
+        if (typeof bF[cmdname] != "function") {
+            serial.printerr("Unknown command: "+cmdname)
             println(lang.syntaxfehler())
         }
         else {
             try {
-                bF[cmd[0].toLowerCase()](cmd)
+                if (paneError !== undefined && !bF._nonProgramCmds.includes(cmdname)) throw paneError
+                let ret = bF[cmdname](cmd)
+                if (isPending(ret)) yield ret
             }
             catch (e) {
                 serial.printerr(`${e}\n${e.stack || "Stack trace undefined"}`)
@@ -4243,17 +4289,13 @@ while (!tbasexit) {
             }
         }
 
-        println(prompt)
+        if (!tbasexit) println(prompt)
     }
-}*/
 
-bF.bulkLoadText = function(prg) { // LOAD function
-    // read the source
-    prg.split('\n').forEach((line) => {
-        var i = line.indexOf(" ")
-        var lnum = line.slice(0, i)
-        if (isNaN(lnum)) throw lang.illegalType()
-        cmdbuf[lnum] = line.slice(i + 1, line.length)
-    })
+    if (bF._programText() !== oldProgram || cmdname == "new")
+        editor.put(bF._programText())
+    else if (paneError !== undefined)
+        editor.touch() // couldn't be taken; try again on the next command
 }
-Object.freeze(bF)
+
+} // END OF TerranBASIC

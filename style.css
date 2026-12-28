@@ -1,9 +1,24 @@
+/* The Warmth theme of the Microtone (microtone-worker/css/microtone.css): ABS plastic that has been yellowing since 1989 */
+:root {
+    --bg: #c6b78c;            /* the enclosure, deepest tone */
+    --panel: #d5c8a2;         /* moulded panels */
+    --well: #efe8d0;          /* recesses to type into */
+    --fg: #2e2a1e;            /* silkscreened lettering */
+    --accent: #93330a;        /* burnt orange */
+    --accent-dark: #7a2a08;
+    --border: #a08f66;        /* mould line */
+    --abs-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='3.6' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)' opacity='0.24'/%3E%3C/svg%3E");
+    --abs-bevel:
+        inset 0 1px 0 rgba(255, 252, 236, 0.55),
+        inset 0 -1px 0 rgba(92, 73, 33, 0.20);
+}
 html {
- background-color: #F0EDE5;
+ background: var(--bg) var(--abs-grain);
+ background-size: 200px 200px;
 }
 body {
  font-family:Open Sans,Arial;
- color:#454545;
+ color:var(--fg);
  font-size:16px;
  margin:2em auto;
  padding:1em;
@@ -91,10 +106,10 @@ html.inverted.contrast span.mfw {
  color:#a10000
 }
 a {
- color:#07a
+ color:var(--accent)
 }
 a:visited {
- color:#941352
+ color:var(--accent-dark)
 }
 .noselect {
  -webkit-touch-callout:none;
@@ -186,35 +201,6 @@ span.visited-maroon {
  color:#85144b
 }
 
-charcell {
-    width: 9px;
-    height: 15px;
-    margin: 0;
-    padding: 0;
-    display: inline-block;
-    background-repeat: no-repeat;
-    background-image: url("hp2640.png");
-    background-blend-mode: screen;
-}
-
-charcursor {
-    width: 9px;
-    height: 15px;
-    margin: 0 -9px 0 0;
-    padding: 0;
-    display: inline-block;
-    background-repeat: no-repeat;
-    background-image: url("hp2640.png");
-    background-blend-mode: screen;
-    background-position: -135px -225px;
-    animation: blink-animation 0.5s infinite;
-    -webkit-animation: blink-animation 0.5s infinite;
-}
-
-.blink {
-    animation: blink-animation 0.5s infinite;
-    -webkit-animation: blink-animation 0.5s infinite;
-}
 @keyframes blink-animation {
     0% {opacity: 0;}
     5% {opacity: 1;}
@@ -222,53 +208,179 @@ charcursor {
     55% {opacity: 0;}
     100% {opacity: 0;}
 }
-@-webkit-keyframes blink-animation blink-animation {
-    0% {opacity: 0;}
-    5% {opacity: 1;}
-    50% {opacity: 1;}
-    55% {opacity: 0;}
-    100% {opacity: 0;}
-}
-
+/* All positions are relative to the 786x530 console so that the whole thing shrinks on small screens */
 #console {
-    width: 720px;
-    height: 480px;
+    position: relative;
+    width: 100%;
+    aspect-ratio: 786 / 530;
     background: url("crt_grad.png") no-repeat;
     background-size: 100% 100%;
-    line-height: 9px;
     box-shadow: 0px 0px 16px rgba(0, 0, 0, 0.5);
-    margin: 16px 0px;
-    padding: 25px 33px;
+    margin: 0 0 20px;
     border-radius: 16px;
+    overflow: hidden;
 }
 
-#gridcontainer {
-    display:grid;
-    grid-gap:24px;
-    align-items: center;
+#tube {
+    position: absolute;
+    left: calc(100% * 33 / 786);
+    top: calc(100% * 25 / 530);
+    width: calc(100% * 720 / 786);
+    height: calc(100% * 480 / 530);
+}
+
+#pixellayer, #textlayer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+}
+
+#cursor {
+    position: absolute;
+    width: calc(100% / 80);
+    height: calc(100% / 32);
+    opacity: 0.5;
+}
+
+#console:focus-within #cursor {
+    animation: blink-animation 0.5s infinite;
+}
+
+/* invisible, see initKeyboard() in runner.js */
+#keyboard {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    resize: none;
+    cursor: text;
+    font-size: 16px; /* mobile browsers will zoom in if it's any smaller */
 }
 
 console {
     width: 786px;
-    display: inline-block;
+    max-width: 100%;
+    display: block;
 }
 
 #gridcontainer {
-    grid-template-columns: 786px auto;
+    display: grid;
+    grid-gap: 24px;
+    grid-template-columns: 828px minmax(0, 1fr); /* console + padding and borders of its panel */
 }
-
 
 header {
     display: block;
 }
 
+/* A row of keys in a slot of the case, after the keyboard of the Apple II */
 controlpanel {
-    display: inline-block;
-    margin-bottom: 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 3px;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 7px 8px 5px;
+    border-radius: 8px;
+    background: #231a12;
+    box-shadow:
+        inset 0 4px 6px rgba(0, 0, 0, 0.6),
+        0 1px 0 rgba(255, 252, 236, 0.55),
+        0 -1px 0 rgba(92, 73, 33, 0.45);
+}
+
+/* The borders are the slanted sides of a keycap and ::before is the scooped top. A pressed key loses its height from the
+ * front side; the margin makes up for it so that nothing else moves */
+controlpanel button {
+    --travel: 0px;
+    --key-top: linear-gradient(180deg, #4a3626 0%, #5a4431 45%, #745b43 100%);
+    --key-rim: #9c8063;
+
+    position: relative;
+    isolation: isolate;
+    box-sizing: border-box;
+    min-width: 76px;
+    height: calc(52px - var(--travel));
+    margin: var(--travel) 0 0;
+    padding: 0 8px;
+    border-style: solid;
+    border-width: 3px 7px calc(12px - var(--travel));
+    border-color: #866a4c #55402d #38291c;
+    border-radius: 6px;
+    background: #55402d;
+    color: #fbf3dc;
+    font: 500 0.8rem/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    /* this is the release: down like a switch, up like a rubber dome */
+    transition: height 150ms cubic-bezier(0.22, 0.9, 0.28, 1),
+                margin 150ms cubic-bezier(0.22, 0.9, 0.28, 1),
+                border-width 150ms cubic-bezier(0.22, 0.9, 0.28, 1);
+}
+controlpanel button::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    z-index: -1;
+    border-radius: 5px;
+    background: var(--key-top);
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), inset 0 -1px 0 var(--key-rim), 0 0 3px rgba(0, 0, 0, 0.35);
+}
+/* keeps the edges clickable while the key moves away from under the pointer */
+controlpanel button::after {
+    content: "";
+    position: absolute;
+    inset: -8px -7px;
+}
+controlpanel button:hover:not(:disabled)::before {
+    filter: brightness(1.12);
+}
+controlpanel button:active:not(:disabled) {
+    --travel: 6px;
+    transition-duration: 15ms;
+}
+controlpanel button:focus-visible {
+    outline: 2px solid #fbf3dc;
+    outline-offset: 1px;
+}
+controlpanel button:disabled {
+    color: rgba(251, 243, 220, 0.38);
+}
+
+/* the one coloured key; stays down for as long as the program is running */
+#button_run {
+    --key-top: linear-gradient(180deg, #7e2b08 0%, #93330a 45%, #ad4a1c 100%);
+    --key-rim: #d0713f;
+    border-color: #b9582a #7a2a08 #521a04;
+    background: #7a2a08;
+}
+#button_run:disabled {
+    --travel: 6px;
+    color: #fbf3dc;
+}
+
+#button_reset {
+    margin-left: 12px;
+    margin-right: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    controlpanel button { transition: none; }
 }
 
 message {
     display: block;
+    margin-top: 24px;
+    padding: 4px 20px;
+    line-height: 1.3;
 }
 
 github {
@@ -277,27 +389,69 @@ github {
 
 gridpane {
     display: block;
-    height: 100%;
+    padding: 20px;
+}
+
+gridpane, message {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel) var(--abs-grain);
+    background-size: 200px 200px;
+    box-shadow: var(--abs-bevel), 0 1px 2px rgba(74, 58, 24, 0.32);
+}
+
+#programpane {
+    display: flex;
+    flex-direction: column;
 }
 
 #consolepane {
-    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
 }
 
 #programinput {
+    flex: 1;
+    box-sizing: border-box;
     width: 100%;
-    height: calc(100% - 48px);
     min-height: 16rem;
+    padding: 8px 10px;
+    border: 1px solid #9d8c62;
+    border-radius: 5px;
+    background: var(--well);
+    box-shadow: inset 0 1px 2.5px rgba(80, 62, 26, 0.30);
+    color: var(--fg);
+}
+#programinput:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 0;
 }
 #proginputlabel {
-    display: table-cell;
-    height: 48px;
-    padding: 0 1em;
-    vertical-align: middle;
+    margin: 0 0 12px;
+    line-height: 1.4;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1240px) {
     #gridcontainer {
-        grid-template-columns: auto;
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 520px) {
+    gridpane {
+        padding: 10px;
+    }
+    controlpanel button {
+        min-width: 0;
+        padding: 0 2px;
+        border-left-width: 5px;
+        border-right-width: 5px;
+        font-size: 0.7rem;
+        letter-spacing: 0;
+    }
+    #button_reset {
+        margin-left: 4px;
+        margin-right: 4px;
     }
 }
